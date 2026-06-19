@@ -24,6 +24,13 @@ def render_coordinates(state):
             'tcp': {'name': 'tcp', 'status': 'complete', 'parent': 'robot_base'},
         }
 
+    # Surface non-fatal issues encountered while importing the CSM
+    import_warnings = getattr(state, "import_warnings", None)
+    if import_warnings:
+        with st.expander(f"⚠️ {len(import_warnings)} Hinweis(e) beim Import der Koordinatensysteme"):
+            for w in import_warnings:
+                st.warning(w)
+
     tab1, tab2 = st.tabs(["KOS-Hierarchie", "Transformationen"])
 
     # ========== TAB 1: KOS-Hierarchie ==========
@@ -272,6 +279,8 @@ def _render_mesh_manager(state):
             tris = m.get("triangles")
             n_v = len(verts) if verts is not None else 0
             n_t = len(tris) if tris is not None else 0
+            is_points = tris is None or m.get("kind") == "points"
+            geom_desc = "Punktwolke" if is_points else f"{n_t:,} Dreiecke"
             color = _MESH_COLORS[idx % len(_MESH_COLORS)]
 
             col_vis, col_info, col_del = st.columns([1, 5, 1])
@@ -290,7 +299,7 @@ def _render_mesh_manager(state):
                     f"background:{color};border-radius:2px;margin-right:6px;"
                     f"vertical-align:middle;'></span>"
                     f"`{m.get('name', '?')}` — "
-                    f"{n_v:,} Vertices, {n_t:,} Dreiecke "
+                    f"{n_v:,} Vertices, {geom_desc} "
                     f"(KOS: `{m.get('target_cs', '?')}`)",
                     unsafe_allow_html=True,
                 )
@@ -308,8 +317,9 @@ def _render_mesh_manager(state):
             type=["stl", "npz"],
             key="mesh_uploader",
             help=(
-                "STL (binär oder ASCII) oder NPZ mit den Arrays "
-                "'vertices' (N×3, mm) und 'triangles' (M×3)."
+                "STL (binär oder ASCII) oder NPZ mit dem Array 'vertices' "
+                "(N×3, mm) und optional 'triangles' (M×3). Ohne 'triangles' "
+                "wird die Datei als Punktwolke (Laserscan) behandelt."
             ),
         )
 
@@ -343,9 +353,10 @@ def _render_mesh_manager(state):
                 verts, tris = parse_mesh_bytes(uploaded.getvalue(), uploaded.name)
                 add_workpiece_mesh(state, scan_name.strip() or "scan",
                                    target_cs, verts, tris)
+                geom_desc = "Punktwolke" if tris is None else f"{len(tris):,} Dreiecke"
                 st.success(
-                    f"Mesh '{uploaded.name}' hinzugefügt: "
-                    f"{len(verts):,} Vertices, {len(tris):,} Dreiecke."
+                    f"'{uploaded.name}' hinzugefügt: "
+                    f"{len(verts):,} Vertices, {geom_desc}."
                 )
                 st.rerun()
             except Exception as e:
@@ -401,19 +412,42 @@ def _render_3d_visualization(state):
         z=float(bb_max[2] + bb_size * 1.5),
     )
 
-    # ── Workpiece meshes ──
+    # ── Workpiece meshes (triangulated) and point clouds (laser scans) ──
     for idx, mesh_data in enumerate(meshes):
         if not mesh_data.get("visible", True):
             continue
+
+        verts_in = mesh_data["vertices"].astype(np.float64)
+        tris_in = mesh_data.get("triangles")
+        is_points = tris_in is None or mesh_data.get("kind") == "points"
+        color = _MESH_COLORS[idx % len(_MESH_COLORS)]
+        name = mesh_data.get("name", f"mesh_{idx}")
+
+        if is_points:
+            # Point cloud — render as markers, subsampled for performance.
+            verts = verts_in[~np.isnan(verts_in).any(axis=1)]
+            if verts.size == 0:
+                continue
+            max_pts = 60_000
+            if verts.shape[0] > max_pts:
+                verts = verts[:: (verts.shape[0] // max_pts + 1)]
+            fig.add_trace(go.Scatter3d(
+                x=verts[:, 0], y=verts[:, 1], z=verts[:, 2],
+                mode="markers",
+                marker=dict(size=1.5, color=color, opacity=0.85),
+                name=f"{name} (Punktwolke)",
+                hoverinfo="name",
+                showlegend=True,
+            ))
+            continue
+
         verts, tris = _clean_and_decimate(
-            mesh_data["vertices"].astype(np.float64),
-            mesh_data["triangles"].astype(np.int64),
+            verts_in,
+            np.asarray(tris_in, dtype=np.int64),
             max_tris=80_000,
         )
         if verts.size == 0 or tris.size == 0:
             continue
-
-        color = _MESH_COLORS[idx % len(_MESH_COLORS)]
         fig.add_trace(go.Mesh3d(
             x=verts[:, 0], y=verts[:, 1], z=verts[:, 2],
             i=tris[:, 0], j=tris[:, 1], k=tris[:, 2],
@@ -425,7 +459,7 @@ def _render_3d_visualization(state):
                 roughness=0.6, fresnel=0.1,
             ),
             lightposition=light_pos,
-            name=mesh_data.get("name", f"mesh_{idx}"),
+            name=name,
             showlegend=True,
             hoverinfo="name",
         ))
