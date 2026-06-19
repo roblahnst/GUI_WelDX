@@ -72,6 +72,7 @@ class WeldxFileState:
     filler_material: dict = field(default_factory=dict)
     quality: dict = field(default_factory=dict)
     metadata: dict = field(default_factory=dict)            # from metadata.roboscope + top-level
+    import_warnings: list = field(default_factory=list)     # non-fatal issues surfaced during load
 
     # Completion tracking
     completion: dict = field(default_factory=lambda: {
@@ -574,6 +575,22 @@ def _extract_coordinate_systems(state: WeldxFileState):
             break
 
 
+def _lcs_time_seconds(lcs) -> Optional[np.ndarray]:
+    """Return the time axis of a LocalCoordinateSystem in seconds, or None."""
+    t = getattr(lcs, "time", None)
+    if t is None:
+        return None
+    try:
+        return np.asarray(t.as_quantity("s").magnitude, dtype=np.float64)
+    except Exception:
+        pass
+    try:
+        td = np.asarray(t.as_timedelta()).astype("timedelta64[ns]").astype(np.float64)
+        return td / 1e9
+    except Exception:
+        return None
+
+
 def _extract_cs_from_csm(csm, state: WeldxFileState):
     """Extract coordinate system data from a weldx CoordinateSystemManager."""
     import warnings
@@ -585,52 +602,75 @@ def _extract_cs_from_csm(csm, state: WeldxFileState):
     if root is None and names:
         root = names[0]
 
-    # Build parent map from defined graph edges
-    parent_map = {}
-    if hasattr(csm, "graph"):
-        g = csm.graph
-        for u, v, data in g.edges(data=True):
-            if data.get("defined", False) and v not in parent_map:
-                parent_map[v] = u
-
     for name in names:
-        cs_info = {"name": name, "status": "complete", "parent": parent_map.get(name)}
+        # Parent: use the weldx-native API (correct hierarchy direction).
+        try:
+            parent = csm.get_parent_system_name(name)
+        except Exception:
+            parent = None
+        cs_info = {"name": name, "status": "complete", "parent": parent}
 
         if name == root:
+            cs_info["parent"] = None
             cs_info["translation"] = {"x": 0.0, "y": 0.0, "z": 0.0}
             cs_info["orientation"] = np.eye(3).tolist()
+            cs_info["is_time_dependent"] = False
             cs_info["is_root"] = True
             state.coordinate_systems[name] = cs_info
             continue
 
-        # Get CS relative to root for absolute positioning
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                lcs = csm.get_cs(name, root)
+        # Resolve the transform for absolute positioning. Prefer the
+        # root-relative transform; if that fails (e.g. a time-dependent
+        # chain with mismatched time bases), fall back to the parent-relative
+        # transform rather than silently collapsing the CS onto the origin.
+        lcs = None
+        ref = root
+        for target in (root, parent):
+            if target is None:
+                continue
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    lcs = csm.get_cs(name, target)
+                ref = target
+                break
+            except Exception as exc:
+                if target == root:
+                    state.import_warnings.append(
+                        f"Koordinatensystem '{name}': Transformation zur Wurzel "
+                        f"'{root}' fehlgeschlagen ({type(exc).__name__}); "
+                        f"verwende {'übergeordnetes KOS' if parent else 'Ursprung'} als Bezug."
+                    )
 
-            coords = lcs.coordinates.values
-            if hasattr(coords, "magnitude"):
-                coords = coords.magnitude
-
-            orient = lcs.orientation.values
-
-            if lcs.is_time_dependent:
-                cs_info["is_time_dependent"] = True
-                # Store first-timepoint position for static display
-                c0 = coords[0] if coords.ndim > 1 else coords
-                o0 = orient[0] if orient.ndim > 2 else orient
-                cs_info["translation"] = {"x": float(c0[0]), "y": float(c0[1]), "z": float(c0[2])}
-                cs_info["orientation"] = o0.tolist()
-                # Store full trajectory for TCP path visualization
-                if coords.ndim > 1 and coords.shape[0] > 1:
-                    cs_info["trajectory"] = coords
-            else:
-                cs_info["translation"] = {"x": float(coords[0]), "y": float(coords[1]), "z": float(coords[2])}
-                cs_info["orientation"] = orient.tolist()
-        except Exception:
+        if lcs is None:
             cs_info["translation"] = {"x": 0.0, "y": 0.0, "z": 0.0}
             cs_info["orientation"] = np.eye(3).tolist()
+            cs_info["is_time_dependent"] = False
+            cs_info["unresolved"] = True
+            state.coordinate_systems[name] = cs_info
+            continue
+
+        cs_info["reference_cs"] = ref
+        coords = lcs.coordinates.values
+        if hasattr(coords, "magnitude"):
+            coords = coords.magnitude
+        orient = lcs.orientation.values
+
+        if lcs.is_time_dependent:
+            cs_info["is_time_dependent"] = True
+            # Store first-timepoint position for static display
+            c0 = coords[0] if coords.ndim > 1 else coords
+            o0 = orient[0] if orient.ndim > 2 else orient
+            cs_info["translation"] = {"x": float(c0[0]), "y": float(c0[1]), "z": float(c0[2])}
+            cs_info["orientation"] = o0.tolist()
+            # Store full trajectory + time axis for path visualization
+            if coords.ndim > 1 and coords.shape[0] > 1:
+                cs_info["trajectory"] = coords
+                cs_info["time_seconds"] = _lcs_time_seconds(lcs)
+        else:
+            cs_info["is_time_dependent"] = False
+            cs_info["translation"] = {"x": float(coords[0]), "y": float(coords[1]), "z": float(coords[2])}
+            cs_info["orientation"] = orient.tolist()
 
         state.coordinate_systems[name] = cs_info
 
@@ -653,23 +693,33 @@ def _extract_workpiece_meshes(csm, root: str, state: WeldxFileState):
             continue
 
         for scan_name, scan_obj in node_data.items():
-            if not hasattr(scan_obj, "coordinates") or not hasattr(scan_obj, "triangles"):
+            # SpatialData always has .coordinates; .triangles may be None
+            # (laser-scan point clouds carry no surface triangulation).
+            if not hasattr(scan_obj, "coordinates"):
                 continue
 
             try:
-                # Get vertices (raw, in node CS)
+                # Get vertices (raw, in node CS) and normalise to (N, 3)
                 verts = scan_obj.coordinates
                 if hasattr(verts, "magnitude"):
                     verts = verts.magnitude
                 elif hasattr(verts, "values"):
                     verts = verts.values
-                raw_verts = np.asarray(verts)
+                raw_verts = np.asarray(verts, dtype=np.float64)
+                if raw_verts.ndim != 2 or raw_verts.shape[1] != 3:
+                    raw_verts = raw_verts.reshape(-1, 3)
 
-                # Get triangles
-                tris = scan_obj.triangles
-                if hasattr(tris, "values"):
-                    tris = tris.values
-                tris = np.asarray(tris)
+                # Get triangles if present; otherwise treat as a point cloud
+                tris = getattr(scan_obj, "triangles", None)
+                if tris is not None:
+                    if hasattr(tris, "values"):
+                        tris = tris.values
+                    tris = np.asarray(tris)
+                    if tris.size == 0:
+                        tris = None
+                    else:
+                        tris = tris.reshape(-1, 3).astype(np.int64)
+                kind = "mesh" if tris is not None else "points"
 
                 # Transform vertices from node CS to root CS for visualization
                 viz_verts = raw_verts
@@ -692,6 +742,7 @@ def _extract_workpiece_meshes(csm, root: str, state: WeldxFileState):
                     "name": f"{node_name}/{scan_name}",
                     "scan_name": scan_name,
                     "target_cs": node_name,
+                    "kind": kind,
                     "vertices": viz_verts,
                     "raw_vertices": raw_verts,
                     "triangles": tris,
@@ -1161,10 +1212,14 @@ def parse_mesh_bytes(file_bytes: bytes, filename: str) -> tuple:
     if suffix == ".npz":
         with io.BytesIO(file_bytes) as buf:
             npz = np.load(buf, allow_pickle=False)
-            if "vertices" not in npz or "triangles" not in npz:
-                raise ValueError("NPZ muss 'vertices' und 'triangles' enthalten.")
+            if "vertices" not in npz:
+                raise ValueError("NPZ muss mindestens 'vertices' enthalten.")
             verts = np.asarray(npz["vertices"], dtype=np.float64).reshape(-1, 3)
-            tris = np.asarray(npz["triangles"], dtype=np.int64).reshape(-1, 3)
+            # 'triangles' is optional — without it the data is a point cloud.
+            if "triangles" in npz:
+                tris = np.asarray(npz["triangles"], dtype=np.int64).reshape(-1, 3)
+            else:
+                tris = None
         return verts, tris
     if suffix == ".stl":
         return _parse_stl_bytes(file_bytes)
@@ -1226,7 +1281,12 @@ def add_workpiece_mesh(
     in the CSM root frame is computed for visualization, when a CSM is loaded.
     """
     raw = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
-    tris = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    if triangles is None:
+        tris = None
+    else:
+        tris = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+        if tris.size == 0:
+            tris = None
 
     # Ensure scan_name is unique within current state
     existing = {m.get("scan_name") for m in state.workpiece_meshes}
@@ -1243,6 +1303,7 @@ def add_workpiece_mesh(
         "name": f"{target_cs}/{name}",
         "scan_name": name,
         "target_cs": target_cs,
+        "kind": "mesh" if tris is not None else "points",
         "vertices": viz,
         "raw_vertices": raw,
         "triangles": tris,
@@ -1386,12 +1447,19 @@ def save_weldx_file(state: WeldxFileState, output_path: str):
     if state.metadata:
         out_tree["metadata"] = state.metadata
 
-    # Process: merge into existing process dict rather than replacing
+    # Process: merge into existing process dict rather than replacing.
+    # If a native (typed) weldx process object is present, leave it untouched
+    # so the file stays loadable by the weldx library.
     if state.process or state.shielding_gas or state.filler_material:
         proc = out_tree.get("process")
-        if not isinstance(proc, dict):
+        if proc is not None and not isinstance(proc, dict):
+            proc = None  # native typed object — do not overwrite
+        elif proc is None:
             proc = {}
             out_tree["process"] = proc
+    else:
+        proc = None
+    if proc is not None:
         if state.process:
             # Only write flat editor fields if no native welding_process exists
             if "welding_process" not in proc:
@@ -1504,10 +1572,15 @@ def _sync_meshes_into_csm(state: WeldxFileState, out_tree: dict):
         if not target or target not in csm.coordinate_system_names:
             target = csm.root_system_name
 
-        verts = np.asarray(m.get("raw_vertices", m.get("vertices")), dtype=np.float64)
-        tris = np.asarray(m["triangles"], dtype=np.uint32)
-        if verts.size == 0 or tris.size == 0:
+        verts = np.asarray(m.get("raw_vertices", m.get("vertices")), dtype=np.float64).reshape(-1, 3)
+        if verts.size == 0:
             continue
+        # Triangles are optional — point clouds (laser scans) have none.
+        tris_raw = m.get("triangles")
+        tris = None
+        if tris_raw is not None:
+            tris = np.asarray(tris_raw)
+            tris = tris.reshape(-1, 3).astype(np.uint32) if tris.size else None
 
         # Ensure unique data name across the CSM
         base = m.get("scan_name") or "scan"
@@ -1519,7 +1592,10 @@ def _sync_meshes_into_csm(state: WeldxFileState, out_tree: dict):
         used_names.add(name)
 
         try:
-            sd = SpatialData(coordinates=Q_(verts, "mm"), triangles=tris)
+            if tris is not None:
+                sd = SpatialData(coordinates=Q_(verts, "mm"), triangles=tris)
+            else:
+                sd = SpatialData(coordinates=Q_(verts, "mm"))
             csm.assign_data(sd, name, target)
         except Exception:
             continue
