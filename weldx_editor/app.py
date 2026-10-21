@@ -16,7 +16,7 @@ from weldx_editor.utils.style import (
 )
 from weldx_editor.utils.weldx_io import (
     WeldxFileState, load_weldx_file, load_weldx_from_bytes,
-    save_weldx_file, get_tree_summary, WELDX_AVAILABLE,
+    save_weldx_file, get_tree_summary, WELDX_AVAILABLE, WELDX_IMPORT_ERROR,
     _update_completion,
 )
 from weldx_editor.panels.overview import render_overview
@@ -207,11 +207,12 @@ def render_file_upload():
                     st.session_state.file_loaded = True
                     st.success(f"✅ **{uploaded_file.name}** erfolgreich geladen!")
                     st.rerun()
-                except ImportError:
+                except ImportError as e:
                     st.error(
-                        "❌ Das **weldx**-Paket ist nicht installiert. "
+                        "❌ Das **weldx**-Paket konnte nicht importiert werden. "
                         "Bitte installieren Sie es mit:\n\n"
-                        "```\npip install weldx\n```"
+                        "```\npip install weldx\n```\n\n"
+                        f"Ursache: `{WELDX_IMPORT_ERROR or e}`"
                     )
                 except Exception as e:
                     st.error(f"❌ Fehler beim Laden: {e}")
@@ -243,6 +244,8 @@ def render_file_upload():
             st.caption(f"Version: {weldx.__version__}")
         else:
             st.warning("⚠️ weldx nicht installiert")
+            if WELDX_IMPORT_ERROR:
+                st.caption(f"Importfehler: `{WELDX_IMPORT_ERROR}`")
             st.caption("Demo-Modus ist verfügbar")
 
         st.markdown("#### So funktioniert's")

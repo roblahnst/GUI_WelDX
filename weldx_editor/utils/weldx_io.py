@@ -38,8 +38,10 @@ try:
     import weldx
     from weldx import WeldxFile
     WELDX_AVAILABLE = True
-except ImportError:
+    WELDX_IMPORT_ERROR: Optional[str] = None
+except ImportError as _e:
     WELDX_AVAILABLE = False
+    WELDX_IMPORT_ERROR = f"{type(_e).__name__}: {_e}"
 
 
 def _safe_float(val) -> float:
